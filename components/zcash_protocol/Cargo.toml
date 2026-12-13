@@ -38,6 +38,10 @@ proptest = { workspace = true, optional = true }
 incrementalmerkletree = { workspace = true, optional = true }
 incrementalmerkletree-testing = { workspace = true, optional = true }
 
+[[test]]
+name = "nu8_override"
+required-features = ["hs-runtime-nu8"]
+
 [dev-dependencies]
 proptest.workspace = true
 
@@ -55,6 +59,9 @@ test-dependencies = [
 
 ## Exposes support for working with a local consensus (e.g. regtest).
 local-consensus = []
+
+## HS NU8 bridge: lets the host set the NU8 activation height of Mainnet/Testnet at runtime.
+hs-runtime-nu8 = []
 
 [lints]
 workspace = true
