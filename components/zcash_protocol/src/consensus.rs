@@ -537,97 +537,6 @@ impl<P: Parameters> NetworkConstants for P {
     }
 }
 
-/// The compiled-in NU8 activation height of a standard network (ZIP 280), ignoring any runtime
-/// override. `None` for Regtest, whose heights come from [`crate::local_consensus`].
-pub fn nu8_activation_height_default(network: NetworkType) -> Option<BlockHeight> {
-    match network {
-        NetworkType::Main => None,
-        NetworkType::Test => Some(BlockHeight(4_726_000)),
-        NetworkType::Regtest => None,
-    }
-}
-
-#[cfg(not(feature = "hs-runtime-nu8"))]
-fn nu8_activation_height(network: NetworkType) -> Option<BlockHeight> {
-    nu8_activation_height_default(network)
-}
-
-#[cfg(feature = "hs-runtime-nu8")]
-fn nu8_activation_height(network: NetworkType) -> Option<BlockHeight> {
-    hs_runtime_nu8::get(network).or_else(|| nu8_activation_height_default(network))
-}
-
-#[cfg(feature = "hs-runtime-nu8")]
-pub use hs_runtime_nu8::{
-    Nu8OverrideError, nu8_activation_height_override, set_nu8_activation_height_override,
-};
-
-/// HS NU8 bridge: a process-global NU8 activation height for Mainnet and Testnet, set at runtime
-/// while the mainnet height is not yet assigned in ZIP 280. It applies to every consumer of
-/// [`MainNetwork`] / [`TestNetwork`] in the process.
-#[cfg(feature = "hs-runtime-nu8")]
-mod hs_runtime_nu8 {
-    use core::sync::atomic::{AtomicU32, Ordering};
-
-    use super::{BlockHeight, MAIN_NETWORK, NetworkType, NetworkUpgrade, Parameters, TEST_NETWORK};
-
-    /// 0 means "no override": height 0 is never a valid NU8 activation height.
-    static MAIN: AtomicU32 = AtomicU32::new(0);
-    static TEST: AtomicU32 = AtomicU32::new(0);
-
-    /// Why [`set_nu8_activation_height_override`] refused a value.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Nu8OverrideError {
-        /// Only Mainnet and Testnet carry an override.
-        UnsupportedNetwork,
-        /// NU8 must activate strictly after NU7 on that network.
-        NotAfterNu7,
-    }
-
-    fn slot(network: NetworkType) -> Option<&'static AtomicU32> {
-        match network {
-            NetworkType::Main => Some(&MAIN),
-            NetworkType::Test => Some(&TEST),
-            NetworkType::Regtest => None,
-        }
-    }
-
-    pub(super) fn get(network: NetworkType) -> Option<BlockHeight> {
-        match slot(network)?.load(Ordering::Relaxed) {
-            0 => None,
-            height => Some(BlockHeight::from_u32(height)),
-        }
-    }
-
-    /// Sets (`Some`) or clears (`None`) the NU8 activation height of a standard network.
-    pub fn set_nu8_activation_height_override(
-        network: NetworkType,
-        height: Option<BlockHeight>,
-    ) -> Result<(), Nu8OverrideError> {
-        let slot = slot(network).ok_or(Nu8OverrideError::UnsupportedNetwork)?;
-        let value = match height {
-            None => 0,
-            Some(height) => {
-                let nu7 = match network {
-                    NetworkType::Main => MAIN_NETWORK.activation_height(NetworkUpgrade::Nu7),
-                    _ => TEST_NETWORK.activation_height(NetworkUpgrade::Nu7),
-                };
-                if nu7.is_some_and(|nu7| height <= nu7) {
-                    return Err(Nu8OverrideError::NotAfterNu7);
-                }
-                u32::from(height)
-            }
-        };
-        slot.store(value, Ordering::Relaxed);
-        Ok(())
-    }
-
-    /// The runtime override alone, `None` when the compiled-in value applies.
-    pub fn nu8_activation_height_override(network: NetworkType) -> Option<BlockHeight> {
-        get(network)
-    }
-}
-
 /// Marker struct for the production network.
 #[derive(PartialEq, Eq, Copy, Clone, Debug)]
 pub struct MainNetwork;
@@ -656,7 +565,7 @@ impl Parameters for MainNetwork {
             NetworkUpgrade::Nu6_2 => Some(BlockHeight(3_364_600)),
             NetworkUpgrade::Nu6_3 => Some(BlockHeight(3_428_143)),
             NetworkUpgrade::Nu7 => Some(BlockHeight(3_543_405)),
-            NetworkUpgrade::Nu8 => nu8_activation_height(NetworkType::Main),
+            NetworkUpgrade::Nu8 => Some(BlockHeight(3_685_000)),
             #[cfg(zcash_unstable = "nutachyon")]
             NetworkUpgrade::NuTachyon => None,
         }
@@ -691,7 +600,7 @@ impl Parameters for TestNetwork {
             NetworkUpgrade::Nu6_2 => Some(BlockHeight(4_052_000)),
             NetworkUpgrade::Nu6_3 => Some(BlockHeight(4_134_000)),
             NetworkUpgrade::Nu7 => Some(BlockHeight(4_465_026)),
-            NetworkUpgrade::Nu8 => nu8_activation_height(NetworkType::Test),
+            NetworkUpgrade::Nu8 => Some(BlockHeight(4_726_000)),
             #[cfg(zcash_unstable = "nutachyon")]
             NetworkUpgrade::NuTachyon => None,
         }
@@ -1293,9 +1202,7 @@ mod tests {
         assert_eq!(BranchId::Nu8.network_upgrade(), Some(NetworkUpgrade::Nu8));
     }
 
-    /// NU8 changes only the branch id: every rule a wallet derives from the branch matches NU7, so a
-    /// runtime NU8 height that is off cannot change how mined transactions are read or which pools
-    /// a transaction may use (HS NU8 bridge relies on this).
+    /// This backport keeps the v6 transaction format and pool capabilities of NU7.
     #[test]
     fn nu8_differs_from_nu7_only_in_branch_id() {
         let (nu7, nu8) = (BranchId::Nu7, BranchId::Nu8);
@@ -1314,20 +1221,18 @@ mod tests {
     }
 
     #[test]
-    fn nu8_activates_on_testnet_only() {
-        let activation = TEST_NETWORK
-            .activation_height(NetworkUpgrade::Nu8)
-            .expect("NU8 has a Testnet activation height");
-        assert_eq!(activation, BlockHeight(4_726_000));
-        assert_eq!(
-            BranchId::for_height(&TEST_NETWORK, activation - 1),
-            BranchId::Nu7,
-        );
-        assert_eq!(
-            BranchId::for_height(&TEST_NETWORK, activation),
-            BranchId::Nu8,
-        );
-        assert_eq!(MAIN_NETWORK.activation_height(NetworkUpgrade::Nu8), None);
+    fn nu8_activation_boundaries() {
+        fn check(network: &impl Parameters, height: u32) {
+            let h = BlockHeight(height);
+            assert_eq!(network.activation_height(NetworkUpgrade::Nu8), Some(h));
+            assert_eq!(BranchId::for_height(network, h - 1), BranchId::Nu7);
+            assert_eq!(BranchId::for_height(network, h), BranchId::Nu8);
+            assert_eq!(BranchId::for_height(network, h + 1), BranchId::Nu8);
+            assert_eq!(BranchId::Nu7.height_bounds(network).unwrap().1, Some(h));
+            assert_eq!(BranchId::Nu8.height_bounds(network), Some((h, None)));
+        }
+        check(&MAIN_NETWORK, 3_685_000);
+        check(&TEST_NETWORK, 4_726_000);
     }
 
     #[test]
@@ -1523,7 +1428,7 @@ mod tests {
         );
         assert_eq!(
             BranchId::for_height(&MAIN_NETWORK, BlockHeight(10_000_000)),
-            BranchId::Nu7,
+            BranchId::Nu8,
         );
     }
 }
